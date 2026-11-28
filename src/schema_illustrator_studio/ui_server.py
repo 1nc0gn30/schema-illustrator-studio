@@ -257,6 +257,35 @@ def _cors_origin(handler) -> str:
     return origin if origin and _is_local_origin(origin) else "http://127.0.0.1"
 
 
+_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+_MAX_BODY_BYTES = 1_048_576  # 1 MiB cap on JSON request bodies.
+
+
+class _BadRequest(Exception):
+    """Malformed request (bad Content-Length or JSON body) → HTTP 400."""
+
+
+class _BodyTooLarge(Exception):
+    """Oversized request body → HTTP 413."""
+
+
+def _is_trusted_host(value) -> bool:
+    """True only for loopback Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        hostname = host[1:].split("]")[0]
+    else:
+        try:
+            import ipaddress as _ip
+            if _ip.ip_address(host).is_loopback:
+                return True
+        except ValueError:
+            hostname = host.split(":")[0].strip().lower()
+    return hostname in _TRUSTED_HOSTS
+
+
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     """Multi-threaded HTTP server for responsive Studio UI and API requests."""
 
@@ -267,7 +296,68 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 class StudioRequestHandler(BaseHTTPRequestHandler):
     """Request handler for Schema Illustrator Studio UI and REST APIs."""
 
-    server_version = "SchemaStudioServer/0.1.0"
+    server_version = "SchemaStudio"
+    sys_version = ""
+
+    def _deny_non_loopback_host(self) -> bool:
+        """Reject DNS-rebinding style Host headers with 403. True when denied."""
+        if not _is_trusted_host(self.headers.get("Host", "")):
+            body = b'{"error": "Forbidden: non-loopback Host header"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
+    def _send_security_headers(self) -> None:
+        # No X-Frame-Options on purpose: it cannot express an allowlist and
+        # SAMEORIGIN would break the first-party Studio embed on :3000.
+        # script/style 'unsafe-inline' covers this page's own first-party app
+        # logic + init scripts + presentational attributes (audited: no eval,
+        # no remote code, no external fetches — all scripts same-origin).
+        # Google Fonts allowlisted for the Space Grotesk / JetBrains Mono /
+        # Inter webfonts.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "img-src 'self' data: blob:; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
+            "connect-src 'self' http://127.0.0.1:* http://localhost:*; "
+            "frame-ancestors 'self' http://127.0.0.1:3000 http://localhost:3000 http://127.0.0.1:* http://localhost:*; "
+            "base-uri 'self'; "
+            "object-src 'none'"
+        )
+
+    def end_headers(self) -> None:
+        self._send_security_headers()
+        super().end_headers()
+
+    def _read_json_body(self):
+        raw_len = (self.headers.get("Content-Length", "0") or "0").split(",")[0].strip()
+        try:
+            content_len = int(raw_len) if raw_len else 0
+        except ValueError:
+            raise _BadRequest("Invalid Content-Length")
+        if content_len < 0:
+            raise _BadRequest("Invalid Content-Length")
+        if content_len > _MAX_BODY_BYTES:
+            raise _BodyTooLarge("Payload Too Large")
+        if content_len == 0:
+            return {}
+        raw = self.rfile.read(content_len).decode("utf-8", errors="replace")
+        if not raw.strip():
+            return {}
+        try:
+            data = json.loads(raw)
+        except Exception as e:
+            raise _BadRequest(f"Invalid JSON payload: {e}")
+        return data if isinstance(data, dict) else {}
 
     def do_OPTIONS(self) -> None:
         """Handle CORS pre-flight requests."""
@@ -277,6 +367,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         """Handle GET requests for UI assets, samples, and diagnostics."""
+        if self._deny_non_loopback_host():
+            return
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path
 
@@ -302,7 +394,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         """Handle POST API requests."""
-
+        if self._deny_non_loopback_host():
+            return
         if not _is_local_origin(self.headers.get("Origin")):
 
             self.send_error(403, "Cross-origin request blocked")
@@ -311,16 +404,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path
 
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length <= 0:
-            self._send_json({"success": False, "error": "Empty request body"}, status=HTTPStatus.BAD_REQUEST)
-            return
-
         try:
-            body_bytes = self.rfile.read(content_length)
-            req_data = json.loads(body_bytes.decode("utf-8"))
-        except Exception as e:
-            self._send_json({"success": False, "error": f"Invalid JSON payload: {e}"}, status=HTTPStatus.BAD_REQUEST)
+            req_data = self._read_json_body()
+        except _BodyTooLarge as e:
+            self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        except _BadRequest as e:
+            self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if not req_data:
+            self._send_json({"success": False, "error": "Empty request body"}, status=HTTPStatus.BAD_REQUEST)
             return
 
         schema_text = req_data.get("schema", "")
@@ -516,7 +609,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         found_file: Optional[Path] = None
         for root in possible_roots:
             candidate = safe_normalize_path(root / req_path.lstrip("/"))
-            if candidate.exists() and candidate.is_file():
+            try:
+                inside = candidate.is_relative_to(root.resolve())
+            except AttributeError:
+                inside = str(candidate).startswith(str(root.resolve()))
+            if inside and candidate.exists() and candidate.is_file():
                 found_file = candidate
                 break
 
