@@ -812,6 +812,10 @@
         Metrics
       </button>
 
+      <button id="btn-schema-link" class="btn btn-outline" type="button" title="Copy shareable schema view link">
+        ⧉ Copy Schema Link
+      </button>
+
       <button id="btn-export-svg" class="btn btn-outline" title="Download standalone SVG ERD">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
         Export SVG
@@ -999,6 +1003,7 @@
   </footer>
 
   <!-- 100% IN-BROWSER CLIENT-SIDE SOVEREIGN SCRIPT ENGINE -->
+  <script src="schema_share.js"></script>
   <script>
     (function() {
       'use strict';
@@ -2233,6 +2238,56 @@ model Deal {
       // Initialize with default sample
       editor.value = BUILTIN_SAMPLES.ecommerce.code;
       parseAndRender();
+
+      // Shareable schema view links (?sample=&format=). Prefill only — pure client-side render.
+      function buildSchemaLink() {
+        const q = (typeof SchemaShare !== 'undefined') ? SchemaShare.buildSchemaQuery({
+          sample: sampleDropdown.value,
+          format: currentFormat
+        }) : '';
+        return window.location.origin + window.location.pathname + q;
+      }
+      function applySchemaViewFromURL() {
+        if (window.__schemaViewConsumed || typeof SchemaShare === 'undefined') return;
+        window.__schemaViewConsumed = true;
+        const v = SchemaShare.parseSchemaView(window.location.search || '');
+        if (!v) return;
+        if (v.sample && BUILTIN_SAMPLES[v.sample]) {
+          sampleDropdown.value = v.sample;
+          sampleDropdown.dispatchEvent(new Event('change'));
+        }
+        if (v.format) {
+          const chip = Array.prototype.find.call(formatChips, c => c.dataset.format === v.format);
+          if (chip) chip.click();
+        }
+      }
+      function fallbackCopySchemaLink(link) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = link;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        } catch (e) { /* clipboard unavailable; link still built */ }
+      }
+      const btnSchemaLink = document.getElementById('btn-schema-link');
+      if (btnSchemaLink) {
+        btnSchemaLink.addEventListener('click', () => {
+          const link = buildSchemaLink();
+          const done = () => { if (typeof showToast === 'function') showToast('Schema link copied!'); };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(link).then(done).catch(() => { fallbackCopySchemaLink(link); done(); });
+          } else {
+            fallbackCopySchemaLink(link);
+            done();
+          }
+        });
+      }
+      try { applySchemaViewFromURL(); } catch (e) { /* default sample already loaded */ }
 
     })();
   </script>
