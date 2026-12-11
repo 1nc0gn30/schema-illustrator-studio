@@ -39,7 +39,10 @@ class TestLoopbackGuards(unittest.TestCase):
         headers = {"Host": host, "Connection": "close"}
         if extra_headers:
             headers.update(extra_headers)
-        conn.request(method, path, body=body, headers=headers)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         resp = conn.getresponse()
         data = resp.read()
         conn.close()
